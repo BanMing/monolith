@@ -24,6 +24,11 @@ public class MonolithEditor : ModuleRules
 			"PropertyEditor",
 			"Slate",
 			"SlateCore",
+			// Slate-layer PIE input (pie_slate_input): EKeys/FKey from InputCore,
+			// and IPlatformInputDeviceMapper from ApplicationCore for the
+			// platform-user / input-device strong types UE 5.8 requires.
+			"InputCore",
+			"ApplicationCore",
 			"Json",
 			"JsonUtilities",
 			"MessageLog",

@@ -10,6 +10,7 @@ public:
 
     static FMonolithActionResult HandleCreateWidgetBlueprint(const TSharedPtr<FJsonObject>& Params);
     static FMonolithActionResult HandleGetWidgetTree(const TSharedPtr<FJsonObject>& Params);
+    static FMonolithActionResult HandleSnapshot(const TSharedPtr<FJsonObject>& Params);
     static FMonolithActionResult HandleAddWidget(const TSharedPtr<FJsonObject>& Params);
     static FMonolithActionResult HandleRemoveWidget(const TSharedPtr<FJsonObject>& Params);
     static FMonolithActionResult HandleSetWidgetProperty(const TSharedPtr<FJsonObject>& Params);

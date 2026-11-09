@@ -38,6 +38,17 @@
 #include "Kismet2/BlueprintEditorUtils.h"
 #include "Engine/Blueprint.h"
 
+// ui::snapshot (ported from UnrealClaude umg_snapshot) — CDO-diff property
+// serialization plus optional pretty-printed file output.
+#include "JsonObjectConverter.h"
+#include "Misc/FileHelper.h"
+#include "Serialization/JsonSerializer.h"
+#include "Serialization/JsonWriter.h"
+#include "Blueprint/WidgetTree.h"
+#include "Components/PanelWidget.h"
+#include "Components/PanelSlot.h"
+#include "UObject/UnrealType.h"
+
 // Phase 2 (Item #7 / #14) — file-static handler forward declarations. Lives
 // here rather than as static members on FMonolithUIActions because the plan
 // (Phase 2 §F6) prohibits header changes; we register through the class's
@@ -71,6 +82,23 @@ void FMonolithUIActions::RegisterActions(FMonolithToolRegistry& Registry)
         FMonolithActionHandler::CreateStatic(&HandleGetWidgetTree),
         FParamSchemaBuilder()
             .RequiredAssetPath(TEXT("asset_path"), TEXT("Widget Blueprint asset path"))
+            .Build()
+    );
+
+    // Ported from UnrealClaude's umg_snapshot (BanMing fork). Kept as a separate
+    // action rather than folded into get_widget_tree because the two answer
+    // different questions: get_widget_tree reports a fixed set of fields for
+    // every node (useful for "what is in this tree"), while snapshot emits only
+    // the properties the designer actually changed from the class default object
+    // (useful for "what did the designer set", and small enough to diff in git).
+    Registry.RegisterAction(
+        TEXT("ui"), TEXT("snapshot"),
+        TEXT("Export a Widget Blueprint's widget tree as JSON containing ONLY properties that differ from the class default object (CDO), with slot (layout) properties split out from the widget's own. Read-only: there is no apply direction by design. Optionally writes pretty-printed JSON to disk for a git-tracked before/after diff. Returns {widget_blueprint_path, snapshot:{widget_blueprint_path, root}, written_to?}."),
+        FMonolithActionHandler::CreateStatic(&FMonolithUIActions::HandleSnapshot),
+        FParamSchemaBuilder()
+            .RequiredAssetPath(TEXT("asset_path"), TEXT("Widget Blueprint asset path"), { TEXT("widget_blueprint_path") })
+            .Optional(TEXT("widget_name"), TEXT("string"), TEXT("Optional widget FName to snapshot as the subtree root; omit to snapshot the whole tree"))
+            .OptionalDiskPath(TEXT("write_to_file"), TEXT("Optional path (absolute, project-relative, or /Game/... resolved into Content/) to write the snapshot JSON to"))
             .Build()
     );
 
@@ -423,6 +451,299 @@ FMonolithActionResult FMonolithUIActions::HandleGetWidgetTree(const TSharedPtr<F
     }
 
     return FMonolithActionResult::Success(Result);
+}
+
+// --- snapshot (ported from UnrealClaude umg_snapshot) ---
+
+namespace MonolithUIActionsSnapshot
+{
+    /**
+     * Serialize the properties of Object that differ from its class default object.
+     *
+     * Why a CDO diff rather than dumping every property: a Widget Blueprint
+     * node carries hundreds of inherited defaults (colors, padding, brushes)
+     * that nobody authored. Emitting them buries the handful of values a
+     * reviewer actually needs to see and makes two snapshots of an unchanged
+     * asset differ as soon as a CDO default changes in an engine upgrade.
+     *
+     * @param Object    Object to inspect. Null yields an empty object.
+     * @param bSkipSlot When true, the widget's own "Slot" property is skipped.
+     *                  Slots belong to the parent panel (their layout data lives
+     *                  on UPanelSlot, not on the child), so callers serialize
+     *                  them separately via ExportSlot instead of implying the
+     *                  widget owns its own position.
+     * @return JSON object mapping property name -> JSON value for changed
+     *         properties only. Never null; may be empty.
+     */
+    static TSharedPtr<FJsonObject> ExportChangedProperties(UObject* Object, bool bSkipSlot)
+    {
+        TSharedPtr<FJsonObject> Out = MakeShared<FJsonObject>();
+        if (!Object)
+        {
+            return Out;
+        }
+
+        UObject* Defaults = Object->GetClass()->GetDefaultObject();
+
+        for (TFieldIterator<FProperty> It(Object->GetClass()); It; ++It)
+        {
+            FProperty* Property = *It;
+
+            if (bSkipSlot && Property->GetFName() == TEXT("Slot"))
+            {
+                continue;
+            }
+
+            // Designer-visible, persistent state only. Transient fields are
+            // runtime scratch and differ run to run, which would make snapshots
+            // of an unchanged asset unstable.
+            if (!Property->HasAnyPropertyFlags(CPF_Edit) ||
+                Property->HasAnyPropertyFlags(CPF_Transient))
+            {
+                continue;
+            }
+
+#if WITH_EDITOR
+            if (Property->HasAnyPropertyFlags(CPF_EditorOnly))
+            {
+                continue;
+            }
+#endif
+
+            const void* Value = Property->ContainerPtrToValuePtr<void>(Object);
+            const void* Default = Property->ContainerPtrToValuePtr<void>(Defaults);
+            if (Property->Identical(Value, Default))
+            {
+                continue;
+            }
+
+            if (TSharedPtr<FJsonValue> Json =
+                    FJsonObjectConverter::UPropertyToJsonValue(Property, Value))
+            {
+                Out->SetField(Property->GetName(), Json);
+            }
+        }
+
+        return Out;
+    }
+
+    /**
+     * Serialize a panel slot's non-default layout properties.
+     *
+     * @param Slot Slot to inspect. Null yields null (no slot section emitted).
+     * @return JSON object, or null when the slot has no authored values.
+     */
+    static TSharedPtr<FJsonObject> ExportSlot(UPanelSlot* Slot)
+    {
+        if (!Slot)
+        {
+            return nullptr;
+        }
+
+        TSharedPtr<FJsonObject> Out = ExportChangedProperties(Slot, /*bSkipSlot=*/false);
+
+        // Content and Parent restate the tree shape that "children" already
+        // conveys, and they serialize as object paths that churn on every
+        // re-save — both would turn an unchanged asset into a noisy diff.
+        Out->RemoveField(TEXT("Content"));
+        Out->RemoveField(TEXT("Parent"));
+
+        return Out->Values.Num() > 0 ? Out : nullptr;
+    }
+
+    /**
+     * Recursively serialize one widget: identity, changed properties, its slot,
+     * and its children in authored order.
+     *
+     * @param Widget Widget to serialize. Null yields null.
+     * @return JSON object for the subtree, or null for a null widget.
+     */
+    static TSharedPtr<FJsonObject> ExportWidget(UWidget* Widget)
+    {
+        if (!Widget)
+        {
+            return nullptr;
+        }
+
+        TSharedPtr<FJsonObject> Out = MakeShared<FJsonObject>();
+        Out->SetStringField(TEXT("name"), Widget->GetName());
+        Out->SetStringField(TEXT("class"), Widget->GetClass()->GetPathName());
+
+        // is_variable decides whether the widget becomes a Blueprint member,
+        // which is what BindWidget / BindWidgetOptional match against. Flipping
+        // it silently breaks those bindings, so it must be in the diff.
+        Out->SetBoolField(TEXT("is_variable"), Widget->bIsVariable);
+
+        const TSharedPtr<FJsonObject> Properties =
+            ExportChangedProperties(Widget, /*bSkipSlot=*/true);
+        if (Properties->Values.Num() > 0)
+        {
+            Out->SetObjectField(TEXT("properties"), Properties);
+        }
+
+        if (const TSharedPtr<FJsonObject> SlotJson = ExportSlot(Widget->Slot))
+        {
+            Out->SetObjectField(TEXT("slot"), SlotJson);
+        }
+
+        // Sibling order is authored state: it drives both layout and focus
+        // navigation, so it is preserved rather than sorted.
+        if (UPanelWidget* Panel = Cast<UPanelWidget>(Widget))
+        {
+            TArray<TSharedPtr<FJsonValue>> Children;
+            for (int32 i = 0; i < Panel->GetChildrenCount(); ++i)
+            {
+                if (TSharedPtr<FJsonObject> ChildJson = ExportWidget(Panel->GetChildAt(i)))
+                {
+                    Children.Add(MakeShared<FJsonValueObject>(ChildJson));
+                }
+            }
+            if (Children.Num() > 0)
+            {
+                Out->SetArrayField(TEXT("children"), Children);
+            }
+        }
+
+        return Out;
+    }
+
+    /**
+     * Find a widget by FName anywhere in the blueprint's widget tree.
+     *
+     * @param WBP  Widget Blueprint whose tree is searched.
+     * @param Name FName to match.
+     * @return The first matching widget, or null.
+     */
+    static UWidget* FindWidgetByName(UWidgetBlueprint* WBP, FName Name)
+    {
+        if (!WBP || !WBP->WidgetTree)
+        {
+            return nullptr;
+        }
+
+        TArray<UWidget*> AllWidgets;
+        WBP->WidgetTree->GetAllWidgets(AllWidgets);
+        for (UWidget* Widget : AllWidgets)
+        {
+            if (Widget && Widget->GetFName() == Name)
+            {
+                return Widget;
+            }
+        }
+
+        return nullptr;
+    }
+}
+
+FMonolithActionResult FMonolithUIActions::HandleSnapshot(const TSharedPtr<FJsonObject>& Params)
+{
+    // Step 1 — resolve the target blueprint.
+    FMonolithActionResult ParamError;
+    FString AssetPath;
+    if (!MonolithUIInternal::TryGetRequiredString(Params, TEXT("asset_path"), AssetPath, ParamError))
+    {
+        return ParamError;
+    }
+
+    FMonolithActionResult Err;
+    UWidgetBlueprint* WBP = MonolithUIInternal::LoadWidgetBlueprint(AssetPath, Err);
+    if (!WBP)
+    {
+        return Err;
+    }
+    if (!WBP->WidgetTree)
+    {
+        return FMonolithActionResult::Error(TEXT("WidgetBlueprint has no WidgetTree (editor-only data not available)"));
+    }
+
+    // Step 2 — whole tree, or one named subtree.
+    FString WidgetName;
+    Params->TryGetStringField(TEXT("widget_name"), WidgetName);
+
+    UWidget* Root = nullptr;
+    if (!WidgetName.IsEmpty())
+    {
+        Root = MonolithUIActionsSnapshot::FindWidgetByName(WBP, FName(*WidgetName));
+        if (!Root)
+        {
+            return FMonolithActionResult::Error(FString::Printf(
+                TEXT("Widget '%s' not found in %s"), *WidgetName, *AssetPath));
+        }
+    }
+    else
+    {
+        Root = WBP->WidgetTree->RootWidget;
+        if (!Root)
+        {
+            // A freshly created Widget Blueprint legitimately has no root yet.
+            // Reporting that plainly is more useful than failing the call.
+            TSharedPtr<FJsonObject> EmptyResult = MakeShared<FJsonObject>();
+            EmptyResult->SetStringField(TEXT("widget_blueprint_path"), AssetPath);
+            EmptyResult->SetBoolField(TEXT("empty"), true);
+            return FMonolithActionResult::Success(EmptyResult);
+        }
+    }
+
+    // Step 3 — serialize the subtree.
+    const TSharedPtr<FJsonObject> TreeJson = MonolithUIActionsSnapshot::ExportWidget(Root);
+    if (!TreeJson.IsValid())
+    {
+        return FMonolithActionResult::Error(TEXT("Failed to serialize widget tree"));
+    }
+
+    TSharedPtr<FJsonObject> Snapshot = MakeShared<FJsonObject>();
+    Snapshot->SetStringField(TEXT("widget_blueprint_path"), AssetPath);
+    Snapshot->SetObjectField(TEXT("root"), TreeJson);
+
+    FMonolithActionResult Result = FMonolithActionResult::Success(MakeShared<FJsonObject>());
+    Result.Result->SetStringField(TEXT("widget_blueprint_path"), AssetPath);
+    Result.Result->SetObjectField(TEXT("snapshot"), Snapshot);
+
+    // Step 4 — optional file write, so before/after snapshots can be diffed in
+    // git alongside the binary asset they describe.
+    FString WriteTo;
+    if (Params->TryGetStringField(TEXT("write_to_file"), WriteTo) && !WriteTo.IsEmpty())
+    {
+        // Pretty-printed: the whole point of the file is human review, and
+        // compact JSON would diff as one changed line.
+        FString Serialized;
+        const TSharedRef<TJsonWriter<TCHAR, TPrettyJsonPrintPolicy<TCHAR>>> Writer =
+            TJsonWriterFactory<TCHAR, TPrettyJsonPrintPolicy<TCHAR>>::Create(&Serialized);
+        FJsonSerializer::Serialize(Snapshot.ToSharedRef(), Writer);
+
+        FString ResolvedPath = WriteTo;
+        if (ResolvedPath.StartsWith(TEXT("/Game/")))
+        {
+            // Allow the same virtual path form the rest of the UI namespace
+            // accepts; /Game maps to <project>/Content.
+            ResolvedPath = FPaths::ProjectContentDir() / ResolvedPath.Mid(6);
+        }
+        ResolvedPath = FPaths::ConvertRelativePathToFull(
+            FPaths::IsRelative(ResolvedPath) ? FPaths::ProjectDir() / ResolvedPath : ResolvedPath);
+
+        const FString Dir = FPaths::GetPath(ResolvedPath);
+        if (!Dir.IsEmpty())
+        {
+            IFileManager::Get().MakeDirectory(*Dir, /*Tree=*/true);
+        }
+
+        // UTF-8 without BOM: this file is read by diff tools and parsers, not
+        // by Excel. (The project's BOM rule applies to CJK-bearing CSVs.)
+        if (FFileHelper::SaveStringToFile(Serialized, *ResolvedPath,
+                FFileHelper::EEncodingOptions::ForceUTF8WithoutBOM))
+        {
+            Result.Result->SetStringField(TEXT("written_to"), ResolvedPath);
+        }
+        else
+        {
+            // Report rather than fail: the snapshot itself succeeded and is in
+            // the payload, so the caller still has what they asked for.
+            Result.Result->SetStringField(TEXT("write_error"), FString::Printf(
+                TEXT("Could not write to '%s' (check the path and permissions)"), *ResolvedPath));
+        }
+    }
+
+    return Result;
 }
 
 // --- add_widget ---

@@ -3,6 +3,7 @@
 #include "MonolithEditorMapActions.h"
 #include "MonolithPieObjectActions.h"
 #include "MonolithPieInputActions.h"
+#include "MonolithPieSlateInputActions.h"
 #include "MonolithPieTimeseries.h"
 #include "MonolithStatActions.h"
 #include "MonolithSettingsCustomization.h"
@@ -98,6 +99,11 @@ void FMonolithEditorModule::StartupModule()
 	// repeated-input re-apply state is dropped on PIE end via the hook below.
 	FMonolithPieInputActions::RegisterActions(FMonolithToolRegistry::Get());
 	FMonolithPieInputActions::RegisterPieEndHook();
+	// Slate-layer PIE input (mouse / click_widget / gamepad_button / gamepad_axis /
+	// get_focus), ported from UnrealClaude's pie_input. Registered separately from
+	// FMonolithPieInputActions because these drive UMG through FSlateApplication
+	// rather than through PlayerInput/EnhancedInput.
+	FMonolithPieSlateInputActions::RegisterActions(FMonolithToolRegistry::Get());
 	// Gap 10: programmatic stat-group counter/cycle readout (#if STATS gated).
 	FMonolithStatActions::RegisterActions(FMonolithToolRegistry::Get());
 

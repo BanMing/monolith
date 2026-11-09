@@ -53,6 +53,7 @@
 #include "Animation/AnimBlueprint.h"          // UAnimBlueprint (GeneratedClass)
 #include "Materials/MaterialInstanceDynamic.h"
 // asset_type=widget (Phase 1 expansion)
+#include "UnrealClient.h" // FScreenshotRequest (capture_screenshot)
 #include "Blueprint/UserWidget.h"
 #include "Blueprint/WidgetBlueprintGeneratedClass.h"
 #include "Components/Widget.h"
@@ -802,6 +803,14 @@ void FMonolithEditorActions::RegisterActions(FMonolithLogCapture* LogCapture)
 		TEXT("Get current editor viewport camera position, rotation, FOV, and resolution"),
 		FMonolithActionHandler::CreateStatic(&HandleGetViewportInfo),
 		MakeShared<FJsonObject>());
+
+	Registry.RegisterAction(TEXT("editor"), TEXT("capture_screenshot"),
+		TEXT("Queue a Slate-composited screenshot of the active PIE viewport (game + UMG/HUD) and return the directory the PNG will land in. Unlike capture_pie_movement_clip this is a one-shot: it queues an FScreenshotRequest and returns immediately, because the capture is drained by the PIE viewport tick — blocking here would prevent it from ever being written. Ported from UnrealClaude's capture_pie_screenshot."),
+		FMonolithActionHandler::CreateStatic(&HandleCaptureScreenshot),
+		FParamSchemaBuilder()
+			.Optional(TEXT("show_ui"), TEXT("boolean"), TEXT("Capture the post-Slate backbuffer so UMG/HUD widgets appear (default true). false captures the scene only."), TEXT("true"))
+			.OptionalDiskPath(TEXT("output_path"), TEXT("Optional absolute or project-relative PNG path. Omit for UE's auto-numbered Saved/Screenshots/<PlatformEditor>/ScreenShotNNNNN.png naming."))
+			.Build());
 
 	Registry.RegisterAction(TEXT("editor"), TEXT("capture_system_gif"),
 		TEXT("Capture a Niagara system as a sequence of PNG frames with optional GIF encoding via ffmpeg or python"),
@@ -3882,6 +3891,93 @@ FMonolithActionResult FMonolithEditorActions::HandleStitchFlipbook(
 	{
 		Result->SetNumberField(TEXT("sources_deleted"), DeletedCount);
 	}
+
+	return FMonolithActionResult::Success(Result);
+}
+
+FMonolithActionResult FMonolithEditorActions::HandleCaptureScreenshot(
+	const TSharedPtr<FJsonObject>& Params)
+{
+	// Step 1 — sanity: editor present and a PIE viewport exists.
+	//
+	// Without an active PIE viewport the FScreenshotRequest queue is never
+	// drained: UGameViewportClient::ProcessScreenShots only runs inside a
+	// PIE/game viewport tick. Failing fast beats queueing a request that can
+	// never be written.
+	if (!GEditor)
+	{
+		return FMonolithActionResult::Error(TEXT("Editor is not available."));
+	}
+
+	FViewport* PIEViewport = GEditor->GetPIEViewport();
+	if (!PIEViewport)
+	{
+		return FMonolithActionResult::Error(TEXT(
+			"No PIE viewport is active. Start a PIE session before requesting a "
+			"screenshot — FScreenshotRequest only drains inside the game viewport "
+			"tick, not the editor viewport."));
+	}
+
+	// Step 2 — read options.
+	bool bShowUI = true;
+	Params->TryGetBoolField(TEXT("show_ui"), bShowUI);
+
+	FString RequestedPath;
+	const bool bHasOutputPath = Params.IsValid()
+		&& Params->TryGetStringField(TEXT("output_path"), RequestedPath)
+		&& !RequestedPath.IsEmpty();
+
+	// Step 3 — resolve an explicit path, if one was given. /Game/... is accepted
+	// for symmetry with the UI snapshot action and resolved into Content/.
+	FString ResolvedPath;
+	if (bHasOutputPath)
+	{
+		ResolvedPath = RequestedPath;
+		if (ResolvedPath.StartsWith(TEXT("/Game/")))
+		{
+			ResolvedPath = FPaths::ProjectContentDir() / ResolvedPath.Mid(6);
+		}
+		ResolvedPath = FPaths::ConvertRelativePathToFull(
+			FPaths::IsRelative(ResolvedPath) ? FPaths::ProjectDir() / ResolvedPath : ResolvedPath);
+
+		const FString Dir = FPaths::GetPath(ResolvedPath);
+		if (!Dir.IsEmpty())
+		{
+			IFileManager::Get().MakeDirectory(*Dir, /*Tree=*/true);
+		}
+	}
+
+	// Step 4 — queue the request. With no explicit filename UE writes
+	// Saved/Screenshots/<PlatformEditor>/ScreenShotNNNNN.png using its own
+	// auto-incremented suffix. bShowUI is the load-bearing flag: it captures
+	// the post-Slate backbuffer, which is what makes HUD/UMG widgets appear.
+	FScreenshotRequest::RequestScreenshot(
+		/*Filename=*/       bHasOutputPath ? ResolvedPath : FString(),
+		/*bInShowUI=*/      bShowUI,
+		/*bAddFilenameSuffix=*/ !bHasOutputPath
+	);
+
+	// Step 5 — report where the file will appear. The capture itself happens on
+	// the next tick; the caller polls for the file.
+	//
+	// FPlatformProperties::PlatformName() already carries the "Editor" suffix in
+	// an editor build ("WindowsEditor"), so it is used verbatim — appending
+	// another "Editor" produced a directory that never receives the PNG.
+	const FString ScreenshotDir = FPaths::ConvertRelativePathToFull(
+		FPaths::ProjectSavedDir() / TEXT("Screenshots") /
+		ANSI_TO_TCHAR(FPlatformProperties::PlatformName()));
+
+	TSharedPtr<FJsonObject> Result = MakeShared<FJsonObject>();
+	Result->SetBoolField(TEXT("requested"), true);
+	Result->SetBoolField(TEXT("show_ui"), bShowUI);
+	Result->SetStringField(TEXT("screenshot_dir"), ScreenshotDir);
+	if (bHasOutputPath)
+	{
+		Result->SetStringField(TEXT("screenshot_path"), ResolvedPath);
+	}
+	Result->SetStringField(TEXT("note"), TEXT(
+		"PNG is written on the next viewport tick. Poll screenshot_dir for the "
+		"new file (filename diff against a pre-call listing)."));
 
 	return FMonolithActionResult::Success(Result);
 }
